@@ -90,9 +90,8 @@ browser.runtime.onConnect.addListener((port) => {
       if (entry) entry.helloAcked = true;
       return;
     }
-    if (msg?.type === "pong") return; // 心跳响应
+    if (msg?.type === "pong") return;
     if (msg?.type === "keepalive") {
-      // sidebar 主动保活心跳
       return;
     }
     handlePortMessage(port, msg);
@@ -198,18 +197,18 @@ async function runVisionImage(port, msg) {
 // 所以通过 executeScript 把提取逻辑注入到目标页执行。
 
 async function extractInPage(tabId) {
-  const extractorUrl = browser.runtime.getURL("lib/extractor.js");
-  const extractorCode = await fetch(extractorUrl).then((r) => r.text());
-  
   const [{ result }] = await browser.scripting.executeScript({
     target: { tabId },
-    func: (code) => {
-      const fn = new Function(code + "; return extractReadableFromDocument;");
-      return fn()(document);
-    },
-    args: [extractorCode],
+    files: ["lib/extractor.js"],
   });
-  return result;
+
+  const [{ result: data }] = await browser.scripting.executeScript({
+    target: { tabId },
+    func: () => {
+      return extractReadableFromDocument(document);
+    },
+  });
+  return data;
 }
 
 // ---------- 抓取活动标签 + 提取 ----------

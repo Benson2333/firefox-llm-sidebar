@@ -826,7 +826,11 @@ function createDOMPurify() {
     if (!doc || !doc.documentElement) {
       doc = implementation.createDocument(NAMESPACE, 'template', null);
       try {
-        doc.documentElement.innerHTML = IS_EMPTY_INPUT ? emptyHTML : dirtyPayload;
+        const parser = new DOMParser();
+        const parsedDoc = parser.parseFromString(IS_EMPTY_INPUT ? emptyHTML : dirtyPayload, PARSER_MEDIA_TYPE);
+        while (parsedDoc.body && parsedDoc.body.firstChild) {
+          doc.documentElement.appendChild(parsedDoc.body.firstChild);
+        }
       } catch (_) {
         // Syntax error if dirtyPayload is invalid xml
       }
