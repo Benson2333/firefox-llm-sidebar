@@ -21,7 +21,7 @@ import {
   getPageCached,
   setPageCached,
 } from "../lib/storage.js";
-import { supportsCapability } from "../lib/llm-client.js";
+import { supportsCapability, getActiveModelInfo } from "../lib/llm-client.js";
 import { reportError, reportWarning, installGlobalHandlers } from "../lib/error-reporter.js";
 
 // 装全局错误兜底（捕获 sidebar 页面未捕获的异常 / Promise 拒绝）
@@ -220,15 +220,21 @@ function renderErrorDialog() {
   const time = new Date(p.ts || Date.now()).toLocaleTimeString();
   const total = errorQueue.length;
   const navHint = total > 1 ? `（${currentErrorIdx + 1}/${total}）` : "";
+  
+  const codePart = p.code ? `【${p.code}】` : "";
+  const idPart = p.errorId ? ` ${p.errorId}` : "";
+  
   showNotice({
     kind: kindMap[level] || "error",
-    title: `${titleMap[level] || "后台错误"}${navHint} · ${time}`,
+    title: `${titleMap[level] || "后台错误"}${navHint} · ${time}${codePart}${idPart}`,
     body: `[${p.scope || "unknown"}] ${p.message}${p.userHint ? `\n\n💡 ${p.userHint}` : ""}`,
     detailJson: {
       level,
       scope: p.scope,
       message: p.message,
       kind: p.kind,
+      code: p.code,
+      errorId: p.errorId,
       userHint: p.userHint,
       ts: p.ts,
       details: p.details,
@@ -238,6 +244,7 @@ function renderErrorDialog() {
     extraButtons: [
       ...(currentErrorIdx > 0 ? [{ id: "errPrev", label: "← 上一条" }] : []),
       ...(currentErrorIdx < errorQueue.length - 1 ? [{ id: "errNext", label: "下一条 →" }] : []),
+      ...(p.shareable ? [{ id: "errCopy", label: "复制报错码" }] : []),
       { id: "errClearAll", label: `全部已读（${total}）` },
     ],
   });
@@ -260,6 +267,15 @@ document.addEventListener("click", (e) => {
     unreadErrorCount = 0;
     renderErrorBadge();
     document.getElementById("noticeDialog")?.close();
+  } else if (id === "errCopy") {
+    const p = errorQueue[currentErrorIdx];
+    if (p?.shareable) {
+      navigator.clipboard.writeText(p.shareable).then(() => {
+        setStatus("报错码已复制到剪贴板", "success");
+      }).catch(() => {
+        setStatus("复制失败，请手动复制", "error");
+      });
+    }
   }
 });
 
@@ -602,23 +618,11 @@ async function reloadState() {
   state.providers = await loadProviders();
   state.templates = await loadTemplates();
 
-  const activeProviderId = state.settings.activeProviderId;
-  const cfg = state.providers.find((p) => p.id === activeProviderId);
-  if (cfg && state.settings.activeModelId) {
-    const m = (cfg.models || []).find((m) => m.id === state.settings.activeModelId);
-    state.modelInfo = {
-      provider: {
-        capabilities: {
-          chat: true,
-          streaming: true,
-          vision: !!m?.vision,
-          tools: !!m?.tools,
-        },
-      },
-      model: m,
-    };
-  } else {
+  try {
+    state.modelInfo = await getActiveModelInfo();
+  } catch (e) {
     state.modelInfo = null;
+    console.warn('[sidebar] getActiveModelInfo failed', e);
   }
 }
 
@@ -941,6 +945,22 @@ function appendChatBubble(role, text) {
   return div;
 }
 
+function appendChatBubbles(messages) {
+  const fragment = document.createDocumentFragment();
+  for (const { role, content } of messages) {
+    const div = document.createElement("div");
+    div.className = `chat-msg ${role}`;
+    if (role === "assistant") {
+      div.dataset.raw = content;
+    } else {
+      div.textContent = content;
+    }
+    fragment.appendChild(div);
+  }
+  els.chatList.appendChild(fragment);
+  els.chatList.scrollTop = els.chatList.scrollHeight;
+}
+
 // ---------- 历史 ----------
 
 async function refreshHistoryList() {
@@ -1082,11 +1102,15 @@ function openHistoryItem(it) {
   els.panels.forEach((p) => p.classList.toggle("active", p.id === `panel-${tabName}`));
 
   if (tabName === "chat") {
-    // 清空 chatList，把历史内容作为一条 assistant 消息展示。
-    // 注：chat 历史在 background runChat 阶段已经通过 task/meta 传了 userQuestion，
-    // 在 onTaskDone 里被用作 title；这里只负责把 assistant 输出渲染回 chatList。
     els.chatList.innerHTML = "";
-    appendChatBubble("assistant", it.content);
+    const messages = [];
+    if (it.title && it.title !== "(失败)" && it.title !== "对话") {
+      messages.push({ role: "user", content: it.title });
+    }
+    messages.push({ role: "assistant", content: it.content });
+    appendChatBubbles(messages);
+    chatMessages.length = 0;
+    chatMessages.push(...messages);
     return;
   }
 

@@ -198,67 +198,16 @@ async function runVisionImage(port, msg) {
 // 所以通过 executeScript 把提取逻辑注入到目标页执行。
 
 async function extractInPage(tabId) {
+  const extractorUrl = browser.runtime.getURL("lib/extractor.js");
+  const extractorCode = await fetch(extractorUrl).then((r) => r.text());
+  
   const [{ result }] = await browser.scripting.executeScript({
     target: { tabId },
-    func: () => {
-      // 这段代码在目标页里跑，能访问 document 和 DOMParser
-      const doc = document;
-
-      // === 内联 extractor（与 lib/extractor.js 保持一致）===
-      const title =
-        doc.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
-        doc.querySelector("title")?.textContent?.trim() ||
-        doc.querySelector("h1")?.textContent?.trim() ||
-        "";
-
-      const removeSelectors = [
-        "script", "style", "noscript", "iframe", "svg", "canvas",
-        "nav", "header", "footer", "aside",
-        "[role=navigation]", "[role=banner]", "[role=contentinfo]",
-        ".advertisement", ".ad", ".ads", ".sidebar", ".comment",
-        ".comments", ".share", ".related", ".recommend",
-        "[aria-hidden=true]"
-      ];
-      // 克隆以避免污染原页 DOM
-      const cloned = doc.cloneNode(true);
-      for (const sel of removeSelectors) {
-        cloned.querySelectorAll(sel).forEach((n) => n.remove());
-      }
-
-      const paragraphs = Array.from(cloned.querySelectorAll("p, article, section, main, div"));
-      const scored = paragraphs
-        .map((el) => {
-          const text = (el.textContent || "").trim();
-          if (text.length < 40) return null;
-          const tagDensity = el.getElementsByTagName("*").length || 1;
-          const density = text.length / tagDensity;
-          const links = el.querySelectorAll("a").length;
-          const linkDensity = links / Math.max(1, text.length / 50);
-          return { score: density * (1 - Math.min(0.9, linkDensity)), text };
-        })
-        .filter(Boolean)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 5);
-
-      let text = scored.map((s) => s.text).join("\n\n").trim();
-      if (text.length < 200) {
-        text = (cloned.body?.textContent || "").trim();
-      }
-      text = text.replace(/\s+\n/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/[ \t]{2,}/g, " ");
-
-      const MAX_CHARS = 24000;
-      const truncated = text.length > MAX_CHARS;
-      if (truncated) text = text.slice(0, MAX_CHARS) + "\n\n[...内容已截断...]";
-
-      return {
-        title,
-        text,
-        excerpt: text.slice(0, 240).replace(/\s+/g, " ").trim(),
-        length: text.length,
-        truncated,
-      };
+    func: (code) => {
+      const fn = new Function(code + "; return extractReadableFromDocument;");
+      return fn()(document);
     },
-    // 不需要 world，默认就是 ISOLATED，足够
+    args: [extractorCode],
   });
   return result;
 }
@@ -634,8 +583,13 @@ async function runStream(port, taskId, { scope, provider, model, messages, meta 
 
   if (!wantStreaming) {
     // 非流式分支
+    const ac = new AbortController();
+    const disconnectHandler = () => ac.abort();
+    port.onDisconnect.addListener(disconnectHandler);
+    const abortHandler = (m) => { if (m?.type === "abort" && m?.taskId === taskId) ac.abort(); };
+    port.onMessage.addListener(abortHandler);
     try {
-      const data = await oneShotChat({ provider, model, messages });
+      const data = await oneShotChat({ provider, model, messages, signal: ac.signal, taskId });
       const content = data?.content || "";
       if (!content) {
         port.postMessage({ type: "task/error", taskId, error: "模型返回了空响应（检查模型 id 是否正确）" });
@@ -656,7 +610,14 @@ async function runStream(port, taskId, { scope, provider, model, messages, meta 
         },
       });
     } catch (err) {
-      port.postMessage({ type: "task/error", taskId, error: String(err?.message || err) });
+      if (ac.signal.aborted) {
+        port.postMessage({ type: "task/aborted", taskId });
+      } else {
+        port.postMessage({ type: "task/error", taskId, error: String(err?.message || err) });
+      }
+    } finally {
+      port.onDisconnect.removeListener(disconnectHandler);
+      port.onMessage.removeListener(abortHandler);
     }
     return;
   }
@@ -706,6 +667,7 @@ async function runStream(port, taskId, { scope, provider, model, messages, meta 
       model,
       messages,
       signal: ac.signal,
+      taskId,
     });
 
     // 用 Promise.race 做"15 秒拿不到首 chunk 就 fallback 到非流式"
@@ -751,6 +713,7 @@ async function runStream(port, taskId, { scope, provider, model, messages, meta 
           model,
           messages,
           signal: undefined,
+          taskId,
         });
         const content = data?.content || "";
         if (content) {
