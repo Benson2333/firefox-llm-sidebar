@@ -5,7 +5,7 @@
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](https://opensource.org/licenses/MPL-2.0)
 [![Firefox](https://img.shields.io/badge/Firefox-142%2B-orange)](https://www.mozilla.org/firefox/)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-blue)](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json)
-[![Status: pending AMO review](https://img.shields.io/badge/AMO-Pending-yellow)]()
+[![Version](https://img.shields.io/badge/Version-0.3.6-blue)](https://github.com/Benson2333/firefox-llm-sidebar/releases)
 
 > **Privacy-first**: No analytics, no telemetry, no remote code. All data stays in your browser.
 
@@ -18,13 +18,17 @@
 - **💬 Chat** with the active LLM, optionally with page context pre-loaded
 - **🔍 Selection tools** — explain / translate the highlighted text without leaving the page
 - **⚖️ Multi-model compare** — run 2-4 models side-by-side on the same input
-- **🖼 Vision** (placeholder) — right-click an image → "Identify with LLM 侧边栏"
+- **🖼 Vision** — right-click an image → "Identify with LLM 侧边栏" (supports OpenAI, Anthropic, Gemini, Ollama)
 - **📂 History** — every result is saved locally (IndexedDB), searchable, exportable as Markdown
 - **🧩 Prompt templates** — pre-defined + custom, supports snippet composition
 - **🌙 Auto-summarize** on matching domains (e.g. auto-summarize every GitHub issue you visit)
-- **🛡 Error reporting** — comprehensive diagnostics with privacy-preserving local logs
+- **🛡 Error reporting** — comprehensive diagnostics with error codes and unique error IDs
 - **🎨 Themes** — Dark / Light / Sepia, follows system preference
 - **⌨️ Keyboard shortcuts** — fully rebindable in `about:addons`
+- **⏱️ Request timeout** — 3-minute timeout for all LLM requests
+- **🔄 Auto retry** — automatic retry on network errors or server errors (exponential backoff)
+
+---
 
 ## 🧠 Supported LLM Providers
 
@@ -36,17 +40,28 @@ Built-in adapters for:
 | **DeepSeek** | OpenAI-compatible | deepseek-chat, deepseek-reasoner, deepseek-coder | 64K context, very cheap |
 | **Anthropic** | `/v1/messages` | claude-3.5-sonnet, claude-3-opus, … | Requires CORS-enabled proxy |
 | **Google Gemini** | `/v1beta/models` | gemini-1.5-pro, gemini-1.5-flash, … | Requires CORS-enabled proxy |
-| **Ollama** | `/api/chat` | Any local model | Runs `ollama serve` locally |
+| **Ollama** | `/api/chat` | Any local model | Runs `ollama serve` locally, supports vision |
 | **OpenAI-compatible** | Generic | Any | Kimi, 通义千问, 智谱 GLM, OpenRouter, etc. |
 | **Custom** | User-defined | Any | Point to any base URL |
 
 > **Bring your own API key.** Stored locally, never sent to any third party.
 
+---
+
 ## 📦 Installation
 
-### From AMO (when published)
+### From Mozilla Add-ons
 
-Visit the [LLM 侧边栏 AMO page](#) (link TBD after approval) and click "Add to Firefox".
+Visit the [LLM 侧边栏 AMO page](https://addons.mozilla.org/zh-CN/firefox/addon/llm-%E4%BE%A7%E8%BE%B9%E6%A0%8F/) and click "Add to Firefox".
+
+### From GitHub Releases
+
+1. Download the latest XPI from [Releases](https://github.com/Benson2333/firefox-llm-sidebar/releases)
+2. Open Firefox → `about:addons`
+3. Click the gear icon → "Install Add-on From File..."
+4. Select the downloaded XPI file
+
+> **Note**: Since this is an unsigned extension, you may need to set `xpinstall.signatures.required` to `false` in `about:config`.
 
 ### From source (developer mode)
 
@@ -56,6 +71,8 @@ Visit the [LLM 侧边栏 AMO page](#) (link TBD after approval) and click "Add t
 4. Select `manifest.json`
 
 Temporary add-ons work for the current session; reload after Firefox restart.
+
+---
 
 ## 🛠 Development
 
@@ -71,6 +88,9 @@ web-ext lint --source-dir=.
 
 # Build unsigned .xpi (for self-install via about:config)
 web-ext build --source-dir=. --artifacts-dir=./dist
+
+# Verify build (checks for missing files)
+powershell -ExecutionPolicy Bypass -File scripts\verify-build.ps1
 ```
 
 ### Project structure
@@ -96,19 +116,30 @@ firefox-llm-sidebar/
 │   ├── llm-client.js      # LLM API client
 │   ├── storage.js         # IndexedDB wrapper (settings / history / diagnostics)
 │   ├── stream-renderer.js # streaming Markdown render
+│   ├── request-utils.js   # request queue, timeout, retry utilities
 │   └── providers/         # LLM provider adapters
+│       ├── openai_compat.js
+│       ├── anthropic.js
+│       ├── anthropic_compat.js
+│       ├── gemini.js
+│       └── ollama.js
 ├── vendor/                # vendored dependencies (marked, DOMPurify)
 │   ├── marked.esm.js
 │   └── purify.es.mjs
+├── scripts/               # utility scripts
+│   └── verify-build.ps1   # build verification script
 └── icons/                 # extension icons
 ```
 
 ### Code style
 
 - No build step — the extension is pure ES modules
-- All `innerHTML` with user-provided content must go through `escapeHtml()` or DOMPurify
+- All `innerHTML` with user-provided content must go through DOMPurify
 - All async browser API calls should go through `safeBrowser()` (auto-reports failures)
 - Every code change must pass `node parse-all.mjs` (acorn static check) before packaging
+- Use `DOMParser` instead of direct `innerHTML` assignments for security
+
+---
 
 ## 🤝 Contributing
 
@@ -116,6 +147,8 @@ PRs welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - File bugs / feature requests in [Issues](../../issues)
 - For security issues, see [SECURITY.md](SECURITY.md) (private disclosure)
+
+---
 
 ## 🔒 Privacy
 
@@ -129,13 +162,46 @@ Read the full [PRIVACY.md](PRIVACY.md) (also embedded in AMO submission).
 - Page content sent **only** to the LLM provider when you explicitly request a summary/translate/chat
 - Open source: [PRIVACY.md](PRIVACY.md) code is auditable on GitHub
 
+---
+
 ## 📄 License
 
 [Mozilla Public License 2.0](LICENSE)
 
 Copyright © 2025 WhiteBenson
 
+---
+
 ## 🙏 Acknowledgments
 
 - [marked](https://github.com/markedjs/marked) — Markdown parser
 - [DOMPurify](https://github.com/cure53/DOMPurify) — XSS sanitizer for rendered Markdown
+
+---
+
+## 📝 Changelog
+
+### v0.3.6
+- Fix innerHTML security warnings in DOMPurify and stream-renderer.js
+- Add build verification script (`scripts/verify-build.ps1`)
+- Add task-optimizer skill
+
+### v0.3.5
+- Fix innerHTML security warning in stream-renderer.js
+
+### v0.3.4
+- Add error codes and unique error IDs
+- Add task optimizer skill
+
+### v0.3.3
+- Fix missing `vendor/purify.es.mjs` and `lib/stream-renderer.js` in XPI package
+
+### v0.3.2
+- Fix missing `lib/stream-renderer.js` in XPI package
+
+### v0.3.1
+- Fix vision capabilities across all providers
+- Fix streaming usage data handling
+- Fix chat history restoration
+- Add request timeout control
+- Add error recovery mechanism
