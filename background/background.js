@@ -14,6 +14,7 @@ import {
   visionSendImage,
   supportsCapability,
   instantiateProvider,
+  abortTask,
 } from "../lib/llm-client.js";
 import { loadSettings, loadProviders, addDiag } from "../lib/storage.js";
 import { reportError, reportWarning, installGlobalHandlers, setPortBroadcaster } from "../lib/error-reporter.js";
@@ -124,6 +125,9 @@ async function handlePortMessage(port, msg) {
         return await runSelection(port, msg);
       case "run/vision-image":
         return await runVisionImage(port, msg);
+      case "abort":
+        abortTask(msg.taskId);
+        return;
       case "ping":
         return port.postMessage({ type: "pong", ts: Date.now() });
       default:

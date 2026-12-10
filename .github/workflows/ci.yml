@@ -23,6 +23,9 @@ jobs:
       - name: Run acorn static check
         run: node parse-all.mjs
 
+      - name: Run unit tests
+        run: npm test
+
       - name: Install web-ext
         run: npm install -g web-ext
 

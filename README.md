@@ -86,6 +86,9 @@ web-ext run --source-dir=. --keep-profile-changes
 # Lint (catches AMO-policy violations)
 web-ext lint --source-dir=.
 
+# Run unit tests (node:test)
+npm test
+
 # Build unsigned .xpi (for self-install via about:config)
 web-ext build --source-dir=. --artifacts-dir=./dist
 

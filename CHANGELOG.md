@@ -7,10 +7,33 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Planned
-- Vision model support (right-click image → identify)
 - Cloud sync (optional, end-to-end encrypted, opt-in)
 - Firefox for Android support
 - i18n (zh-CN, en-US)
+
+## [0.3.7] - 2026-12-10
+
+### Fixed
+- 取消排队中的请求时，`RequestQueue.abort()` 现在会以 `AbortError` reject 对应的 Promise，不再永久挂起
+- `abort` 消息不再被后台主分发器当作未知类型并回发 `unknown msg type: abort`；新增 `abort` case 调用 `abortTask()`
+- 默认重试规则不再重试 `AbortError` / abort / cancel，仅对 network / timeout / 5xx / 429 生效
+
+### Changed
+- 请求控制层收敛：`RequestQueue` 与 `withRetry` 只保留在 `lib/request-utils.js`，`lib/llm-client.js` 改为复用，删除重复实现
+- 构建脚本不再错误排除 `lib/stream-renderer.js` 与 `vendor/purify.es.mjs`（此前 `npm run build` 产物缺少这两个文件）
+
+### Added
+- `tests/request-utils.test.mjs`（4 个 `node:test` 用例）与 `npm test`
+- CI 增加单元测试步骤；构建忽略 `tests/**`
+
+## [0.3.1]–[0.3.6] 补记 - 2026-07-05
+
+> 此前条目缺失，以下为摘要；完整说明见 GitHub Releases。
+
+- **0.3.1**：视觉能力修复、流式 usage 修复、聊天历史恢复、非流式取消、超时/重试/并发控制、Provider 缓存
+- **0.3.2 / 0.3.3**：修复 XPI 缺失 `lib/stream-renderer.js` 与 `vendor/purify.es.mjs`
+- **0.3.4 / 0.3.5**：错误码与唯一错误 ID、`innerHTML` 安全警告修复
+- **0.3.6**：全部 `innerHTML` 改为 `DOMParser`、`scripts/verify-build.ps1`、任务优化器 Skill
 
 ## [0.2.0] - 2026-06-17
 
@@ -63,5 +86,6 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - No remote scripts, no eval, no `new Function()`
 - No analytics, no telemetry, no tracking
 
-[Unreleased]: https://github.com/WhiteBenson/firefox-llm-sidebar/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/WhiteBenson/firefox-llm-sidebar/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Benson2333/firefox-llm-sidebar/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/Benson2333/firefox-llm-sidebar/releases/tag/v0.3.7
+[0.1.0]: https://github.com/Benson2333/firefox-llm-sidebar/releases/tag/v0.1.0
