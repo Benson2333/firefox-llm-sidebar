@@ -20,6 +20,9 @@ import {
   listDiag,
   getPageCached,
   setPageCached,
+  saveChatSession,
+  loadChatSession,
+  clearChatSession,
 } from "../lib/storage.js";
 import { supportsCapability, getActiveModelInfo } from "../lib/llm-client.js";
 import { reportError, reportWarning, installGlobalHandlers } from "../lib/error-reporter.js";
@@ -36,6 +39,13 @@ let state = {
   modelInfo: null,
   busy: { summary: false, translate: false, chat: false },
 };
+
+// 当前进行中的任务（用于「停止生成」一键中止）
+const activeTasks = new Set();
+// 记录最近一次总结/翻译的参数，供「重新生成」复用
+const lastRequests = { summary: null, translate: null };
+// 最近一次聊天实际附带的页面上下文（由 background 回报）
+let chatContextInfo = null;
 
 // ---------- background 连接（带自动重连）----------
 
@@ -98,12 +108,26 @@ async function connectBackground() {
             entry.persist = msg.persist;
             taskSinks.set(msg.taskId, entry);
           }
+          if (msg.context) {
+            chatContextInfo = msg.context;
+            refreshPageChip();
+          }
           break;
         case "task/error":
           onTaskError(msg);
           break;
         case "task/aborted":
           onTaskAborted(msg);
+          break;
+        case "selection/text":
+          if (msg.text) {
+            switchToTab("chat");
+            els.chatInput.value = `请解释/讨论下面这段选中内容：\n\n${msg.text}\n\n`;
+            els.chatInput.focus();
+            setStatus("已填入选中内容，可编辑后发送", "");
+          } else {
+            setStatus("没有读到选中文本", "error");
+          }
           break;
         case "command":
           // handle simple commands; also support vision-image which may carry imageUrl
@@ -287,7 +311,11 @@ setInterval(() => {
 }, 25000);
 
 function onTaskStart(msg) {
+  activeTasks.add(msg.taskId);
+  updateStopButton();
   setStatus(`生成中…（${msg.scope}）`, "");
+  // 多模型对比等场景已由调用方创建 sink，避免重复接管同一 taskId
+  if (taskSinks.has(msg.taskId)) return;
   const target = pickResultEl(msg.scope);
   if (!target) return; // chat 自己处理
   // 同步预创建 sink，避免 chunk 在 sink 未就绪时丢包
@@ -323,6 +351,8 @@ function onTaskChunk({ taskId, delta }) {
 
 async function onTaskDone(msg) {
   const entry = taskSinks.get(msg.taskId);
+  activeTasks.delete(msg.taskId);
+  updateStopButton();
   if (entry?.sink) {
     entry.sink.finish();
   }
@@ -367,11 +397,16 @@ async function onTaskDone(msg) {
     }
   }
   taskSinks.delete(msg.taskId);
+  if (msg.content && (msg.scope === "summary" || msg.scope === "translate") && entry?.persist !== false) {
+    setResultActions(msg.scope, true);
+  }
   setStatus("完成", "success");
 }
 
 async function onTaskError({ taskId, error }) {
   const entry = taskSinks.get(taskId);
+  activeTasks.delete(taskId);
+  updateStopButton();
   if (entry?.sink) entry.sink.fail(error);
   if (entry?.scope) setBusy(entry.scope, false);
   taskSinks.delete(taskId);
@@ -432,6 +467,8 @@ async function onTaskError({ taskId, error }) {
 
 function onTaskAborted({ taskId }) {
   const entry = taskSinks.get(taskId);
+  activeTasks.delete(taskId);
+  updateStopButton();
   if (entry?.sink) entry.sink.fail("已取消");
   if (entry?.scope) setBusy(entry.scope, false);
   taskSinks.delete(taskId);
@@ -467,6 +504,8 @@ function createStreamSinkSync(target, opts = {}) {
       target,
       onDone: opts.onDone || (() => setStatus("完成", "success")),
       onError: opts.onError || ((err) => setStatus(err.message, "error")),
+      showCopyButton: opts.showCopyButton !== false,
+      showFollowupButton: !!opts.showFollowupButton,
     })).then((sink) => {
       realSink = sink;
       if (buffer.pending) {
@@ -484,6 +523,7 @@ function createStreamSinkSync(target, opts = {}) {
       if (opts.onRealReady) opts.onRealReady(realSink);
     }).catch((err) => {
       console.error("[sidebar-ai] createStreamSink failed", err);
+      try { opts.onError?.(err); } catch {}
       if (target) {
         target.textContent = "";
         const div = document.createElement("div");
@@ -518,16 +558,21 @@ const els = {
   activeModelSelect: el("activeModelSelect"),
   openSettingsBtn: el("openSettingsBtn"),
   collapseBtn: el("collapseBtn"),
+  stopBtn: el("stopBtn"),
   tabs: document.querySelectorAll(".tab"),
   panels: document.querySelectorAll(".panel"),
   summaryBtn: el("summaryBtn"),
   summaryCompareBtn: el("summaryCompareBtn"),
   summaryResult: el("summaryResult"),
+  summaryActions: el("summaryActions"),
+  summaryRegenBtn: el("summaryRegenBtn"),
   summaryTemplateSelect: el("summaryTemplateSelect"),
   summaryLengthSelect: el("summaryLengthSelect"),
   summaryHint: el("summaryHint"),
   translateBtn: el("translateBtn"),
   translateResult: el("translateResult"),
+  translateActions: el("translateActions"),
+  translateRegenBtn: el("translateRegenBtn"),
   translateTemplateSelect: el("translateTemplateSelect"),
   translateBilingualToggle: el("translateBilingualToggle"),
   targetLangSelect: el("targetLangSelect"),
@@ -536,6 +581,8 @@ const els = {
   chatInput: el("chatInput"),
   chatSendBtn: el("chatSendBtn"),
   chatContextToggle: el("chatContextToggle"),
+  chatPageChip: el("chatPageChip"),
+  chatStarters: el("chatStarters"),
   chatClearBtn: el("chatClearBtn"),
   chatExportBtn: el("chatExportBtn"),
   historyList: el("historyList"),
@@ -562,6 +609,14 @@ ensureSinkReady();
   applyCapabilityAwareUI();
   checkFirstRun();
   checkCurrentPageCached();
+  refreshPageChip();
+  await restoreChatSession();
+
+  // 页面切换 / 标题变化时刷新聊天工具栏的页面标识
+  browser.tabs.onActivated.addListener(() => refreshPageChip());
+  browser.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+    if (changeInfo.title || changeInfo.status === "complete") refreshPageChip();
+  });
 })();
 
 // 当前页是否已总结过 → 顶部显示提示
@@ -668,6 +723,19 @@ function setBusy(scope, busy) {
   }
 }
 
+// 有任务在跑时显示顶部「停止」按钮
+function updateStopButton() {
+  if (els.stopBtn) els.stopBtn.hidden = activeTasks.size === 0;
+}
+
+// 总结/翻译完成后显示「重新生成」
+function setResultActions(scope, show) {
+  const box = scope === "summary" ? els.summaryActions
+            : scope === "translate" ? els.translateActions
+            : null;
+  if (box) box.hidden = !show;
+}
+
 async function refreshActiveModelSelect() {
   const sel = els.activeModelSelect;
   sel.innerHTML = "";
@@ -740,6 +808,33 @@ async function refreshTemplateSelects() {
 
 // ---------- 事件绑定 ----------
 
+function startSummary(templateId) {
+  lastRequests.summary = { templateId };
+  const taskId = crypto.randomUUID();
+  els.summaryResult.innerHTML = "";
+  setResultActions("summary", false);
+  setBusy("summary", true);
+  sendToBackground({ type: "run/summary", taskId, templateId });
+}
+
+function computeTranslateTemplateId() {
+  let templateId = els.translateTemplateSelect.value || undefined;
+  if (els.translateBilingualToggle?.checked) {
+    const bilingual = state.templates.find((t) => t.id === "tpl-translate-bilingual" || /双语|对照/.test(t.name || ""));
+    if (bilingual) templateId = bilingual.id;
+  }
+  return templateId;
+}
+
+function startTranslate(templateId) {
+  lastRequests.translate = { templateId };
+  const taskId = crypto.randomUUID();
+  els.translateResult.innerHTML = "";
+  setResultActions("translate", false);
+  setBusy("translate", true);
+  sendToBackground({ type: "run/translate", taskId, templateId });
+}
+
 function bindUI() {
   els.tabs.forEach((t) => {
     t.addEventListener("click", () => {
@@ -750,6 +845,7 @@ function bindUI() {
       target?.classList.add("active");
       // 切到历史 tab 时刷新一次
       if (t.dataset.tab === "history") refreshHistoryList();
+      if (t.dataset.tab === "chat") refreshPageChip();
     });
   });
 
@@ -797,32 +893,48 @@ function bindUI() {
     applyCapabilityAwareUI();
   });
 
-  els.summaryBtn.addEventListener("click", async () => {
-    const taskId = crypto.randomUUID();
-    els.summaryResult.innerHTML = "";
-    setBusy("summary", true);
-    sendToBackground({
-      type: "run/summary",
-      taskId,
-      templateId: els.summaryTemplateSelect.value || undefined,
-    });
+  els.summaryBtn.addEventListener("click", () => {
+    startSummary(els.summaryTemplateSelect.value || undefined);
+  });
+  els.summaryRegenBtn?.addEventListener("click", () => {
+    if (lastRequests.summary) startSummary(lastRequests.summary.templateId);
   });
 
-  els.translateBtn.addEventListener("click", async () => {
-    const taskId = crypto.randomUUID();
-    els.translateResult.innerHTML = "";
-    setBusy("translate", true);
-    // 双语模式：自动选"中英对照翻译"模板（如果存在）
-    let templateId = els.translateTemplateSelect.value || undefined;
-    if (els.translateBilingualToggle?.checked) {
-      const bilingual = state.templates.find((t) => t.id === "tpl-translate-bilingual" || /双语|对照/.test(t.name || ""));
-      if (bilingual) templateId = bilingual.id;
+  els.translateBtn.addEventListener("click", () => {
+    startTranslate(computeTranslateTemplateId());
+  });
+  els.translateRegenBtn?.addEventListener("click", () => {
+    if (lastRequests.translate) startTranslate(lastRequests.translate.templateId);
+  });
+
+  els.stopBtn?.addEventListener("click", () => {
+    if (activeTasks.size === 0) return;
+    for (const taskId of activeTasks) {
+      sendToBackground({ type: "abort", taskId });
     }
-    sendToBackground({
-      type: "run/translate",
-      taskId,
-      templateId,
-    });
+    setStatus("正在停止…", "");
+  });
+
+  els.chatStarters?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-starter]");
+    if (!btn) return;
+    const kind = btn.dataset.starter;
+    if (kind === "summary") {
+      switchToTab("summary");
+      startSummary(els.summaryTemplateSelect.value || undefined);
+    } else if (kind === "bullets") {
+      const id = state.templates.some((t) => t.id === "tpl-summary-bullet")
+        ? "tpl-summary-bullet"
+        : (els.summaryTemplateSelect.value || undefined);
+      if (id) els.summaryTemplateSelect.value = id;
+      switchToTab("summary");
+      startSummary(id);
+    } else if (kind === "translate") {
+      switchToTab("translate");
+      startTranslate(computeTranslateTemplateId());
+    } else if (kind === "selection") {
+      sendToBackground({ type: "get/selection", requestId: crypto.randomUUID() });
+    }
   });
 
   // 双语模式 toggle 变化时给出提示
@@ -833,6 +945,12 @@ function bindUI() {
   });
 
   els.chatSendBtn.addEventListener("click", sendChat);
+  els.chatContextToggle.checked = state.settings.chatUseContext !== false;
+  els.chatContextToggle.addEventListener("change", async (e) => {
+    await saveSettings({ chatUseContext: e.target.checked });
+    state.settings = await loadSettings();
+    refreshPageChip();
+  });
   els.chatInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -841,8 +959,14 @@ function bindUI() {
   });
   els.chatClearBtn?.addEventListener("click", () => {
     if (!confirm("清空当前对话？")) return;
+    for (const [taskId, entry] of taskSinks) {
+      if (entry.scope === "chat") sendToBackground({ type: "abort", taskId });
+    }
     chatMessages.length = 0;
     els.chatList.innerHTML = "";
+    clearChatSession();
+    updateChatStarters();
+    setBusy("chat", false);
   });
   els.chatExportBtn?.addEventListener("click", exportChatMarkdown);
 
@@ -905,21 +1029,36 @@ const chatMessages = []; // [{role, content}]
 
 async function sendChat() {
   const text = els.chatInput.value.trim();
-  if (!text) return;
+  if (!text || state.busy.chat) return;
   els.chatInput.value = "";
   chatMessages.push({ role: "user", content: text });
   appendChatBubble("user", text);
+  saveChatSession(chatMessages);
+  updateChatStarters();
+  requestChat();
+}
+
+// 没有对话时显示快捷入口
+function updateChatStarters() {
+  if (els.chatStarters) els.chatStarters.hidden = chatMessages.length > 0;
+}
+
+function requestChat() {
   const taskId = crypto.randomUUID();
   const placeholder = appendChatBubble("assistant", "生成中…");
+  setBusy("chat", true);
 
   // chat 用特殊 sink：finish 时把 assistant 完整文本写进 chatMessages
   const sink = createStreamSinkSync(placeholder, {
+    showCopyButton: false,
     onDone: () => {
       const raw = placeholder.dataset.raw || placeholder.textContent || "";
       const last = chatMessages[chatMessages.length - 1];
       if (!(last && last.role === "assistant" && last.content === raw)) {
         chatMessages.push({ role: "assistant", content: raw });
       }
+      saveChatSession(chatMessages);
+      addChatActions(placeholder);
       setStatus("完成", "success");
     },
   });
@@ -930,6 +1069,87 @@ async function sendChat() {
     messages: chatMessages.slice(),
     useContext: !!els.chatContextToggle?.checked,
   });
+}
+
+// 给 assistant 气泡加「复制 / 重新生成」（重新生成只保留在最后一条）
+function addChatActions(bubble) {
+  els.chatList.querySelectorAll(".chat-regen-btn").forEach((b) => b.remove());
+  bubble.querySelector(".chat-actions")?.remove();
+  const actions = document.createElement("div");
+  actions.className = "chat-actions";
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "chat-copy-btn";
+  copyBtn.textContent = "复制";
+  actions.appendChild(copyBtn);
+  const last = chatMessages[chatMessages.length - 1];
+  if (last?.role === "assistant") {
+    const regenBtn = document.createElement("button");
+    regenBtn.type = "button";
+    regenBtn.className = "chat-regen-btn";
+    regenBtn.textContent = "重新生成";
+    actions.appendChild(regenBtn);
+  }
+  bubble.appendChild(actions);
+}
+
+function regenerateChat() {
+  if (state.busy.chat) return;
+  const last = chatMessages[chatMessages.length - 1];
+  if (!last || last.role !== "assistant") {
+    showNotice({ kind: "warn", title: "无法重新生成", body: "当前没有可重新生成的回答", autoCloseMs: 2500 });
+    return;
+  }
+  chatMessages.pop();
+  saveChatSession(chatMessages);
+  const bubbles = els.chatList.querySelectorAll(".chat-msg.assistant");
+  bubbles[bubbles.length - 1]?.remove();
+  requestChat();
+}
+
+// 聊天工具栏显示当前页面（附带上下文时）
+async function refreshPageChip() {
+  const chip = els.chatPageChip;
+  if (!chip) return;
+  if (!els.chatContextToggle?.checked) {
+    chip.hidden = true;
+    return;
+  }
+  try {
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.url || tab.url.startsWith("about:") || tab.url.startsWith("moz-extension:")) {
+      chip.hidden = true;
+      return;
+    }
+    chip.textContent = `📄 ${tab.title || tab.url}${contextSuffix(tab.url)}`;
+    chip.title = tab.url;
+    chip.hidden = false;
+  } catch {
+    chip.hidden = true;
+  }
+}
+
+// 上下文标识后缀：只有 background 确认真的提取成功才显示字数
+function contextSuffix(url) {
+  const info = chatContextInfo && chatContextInfo.url === url ? chatContextInfo : null;
+  if (!info) return "";
+  if (info.attached) return ` · 已附带 ${Number(info.length || 0).toLocaleString()} 字`;
+  if (info.error) return " · 未附带页面";
+  return "";
+}
+
+// 关掉 sidebar 再打开时恢复本次浏览器会话里的聊天
+async function restoreChatSession() {
+  if (!chatMessages.length) {
+    const saved = await loadChatSession();
+    if (saved.length) {
+      chatMessages.push(...saved);
+      await appendChatBubbles(saved);
+      const bubbles = els.chatList.querySelectorAll(".chat-msg.assistant");
+      if (bubbles.length) addChatActions(bubbles[bubbles.length - 1]);
+    }
+  }
+  updateChatStarters();
 }
 
 function appendChatBubble(role, text) {
@@ -945,19 +1165,37 @@ function appendChatBubble(role, text) {
   return div;
 }
 
-function appendChatBubbles(messages) {
+async function appendChatBubbles(messages) {
   const fragment = document.createDocumentFragment();
+  const pending = [];
   for (const { role, content } of messages) {
     const div = document.createElement("div");
     div.className = `chat-msg ${role}`;
     if (role === "assistant") {
       div.dataset.raw = content;
+      pending.push({ div, content });
     } else {
       div.textContent = content;
     }
     fragment.appendChild(div);
   }
   els.chatList.appendChild(fragment);
+
+  // 恢复的历史回答同样走 Markdown 渲染，保证与流式输出观感一致
+  await Promise.all(
+    pending.map(
+      ({ div, content }) =>
+        new Promise((resolve) => {
+          const sink = createStreamSinkSync(div, {
+            showCopyButton: false,
+            onDone: () => resolve(),
+            onError: () => resolve(),
+          });
+          sink.push(content || "");
+          sink.finish();
+        })
+    )
+  );
   els.chatList.scrollTop = els.chatList.scrollHeight;
 }
 
@@ -1100,6 +1338,7 @@ function openHistoryItem(it) {
 
   els.tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
   els.panels.forEach((p) => p.classList.toggle("active", p.id === `panel-${tabName}`));
+  setResultActions(tabName, false);
 
   if (tabName === "chat") {
     els.chatList.innerHTML = "";
@@ -1111,6 +1350,8 @@ function openHistoryItem(it) {
     appendChatBubbles(messages);
     chatMessages.length = 0;
     chatMessages.push(...messages);
+    saveChatSession(chatMessages);
+    updateChatStarters();
     return;
   }
 
@@ -1153,6 +1394,10 @@ async function handleCommand(cmd) {
     case "selection-explain":
       switchToTab("summary");
       sendToBackground({ type: "run/selection", taskId: crypto.randomUUID(), scope: "explain" });
+      break;
+    case "chat-selection":
+      switchToTab("chat");
+      sendToBackground({ type: "get/selection", requestId: crypto.randomUUID() });
       break;
     case "vision-image":
       // cmd from context menu: payload sent by background contains imageUrl in a separate message,
@@ -1261,6 +1506,26 @@ document.addEventListener("click", async (e) => {
     setTimeout(() => { btn.textContent = "复制"; }, 1500);
   } catch (e) {
     reportWarning("sidebar:copy", e.message, { textLength: text.length });
+  }
+});
+
+// 聊天消息的「复制 / 重新生成」
+document.addEventListener("click", async (e) => {
+  const copyBtn = e.target.closest(".chat-copy-btn");
+  if (copyBtn) {
+    const bubble = copyBtn.closest(".chat-msg");
+    const text = bubble?.dataset?.raw || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      copyBtn.textContent = "已复制 ✓";
+      setTimeout(() => { copyBtn.textContent = "复制"; }, 1500);
+    } catch (err) {
+      reportWarning("sidebar:chat-copy", err.message, { textLength: text.length });
+    }
+    return;
+  }
+  if (e.target.closest(".chat-regen-btn")) {
+    regenerateChat();
   }
 });
 

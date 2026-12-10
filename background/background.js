@@ -125,6 +125,8 @@ async function handlePortMessage(port, msg) {
         return await runSelection(port, msg);
       case "run/vision-image":
         return await runVisionImage(port, msg);
+      case "get/selection":
+        return await getSelection(port, msg);
       case "abort":
         abortTask(msg.taskId);
         return;
@@ -217,31 +219,52 @@ async function extractInPage(tabId) {
 
 // ---------- 抓取活动标签 + 提取 ----------
 
-async function fetchActiveTabAndExtract() {
+// 聊天连续提问时复用最近的提取结果，避免每轮都重新注入脚本（60 秒内有效）
+const _extractCache = new Map(); // key -> { ts, extracted }
+const EXTRACT_CACHE_MS = 60000;
+
+function cacheExtract(key, extracted) {
+  if (_extractCache.size >= 10) {
+    _extractCache.delete(_extractCache.keys().next().value);
+  }
+  _extractCache.set(key, { ts: Date.now(), extracted });
+}
+
+async function fetchActiveTabAndExtract({ useCache = false } = {}) {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   if (!tab) throw new Error("没有活动标签");
   if (!tab.url || tab.url.startsWith("about:") || tab.url.startsWith("moz-extension:")) {
     throw new Error("此页面无法提取内容");
   }
-  
+
+  const cacheKey = `${tab.id}:${tab.url}`;
+  if (useCache) {
+    const hit = _extractCache.get(cacheKey);
+    if (hit && Date.now() - hit.ts < EXTRACT_CACHE_MS) {
+      return { extracted: hit.extracted, tab };
+    }
+  }
+
   // 检测本地文件和PDF
   const isFileUrl = tab.url.startsWith("file://");
   const isPdf = tab.url.toLowerCase().endsWith(".pdf");
-  
+
   try {
     // 先尝试常规提取
     const extracted = await extractInPage(tab.id);
     if (extracted && extracted.text && extracted.text.length >= 20) {
+      if (useCache) cacheExtract(cacheKey, extracted);
       return { extracted, tab };
     }
   } catch (e) {
     // 如果常规提取失败，尝试备用方案
     console.warn("[sidebar-ai] 常规提取失败，尝试备用方案", e);
   }
-  
+
   // 备用方案：对于本地文件和PDF等特殊页面
   try {
     const extracted = await extractFallback(tab);
+    if (useCache) cacheExtract(cacheKey, extracted);
     return { extracted, tab };
   } catch (e) {
     throw new Error(`提取页面失败：${e.message || e}`);
@@ -452,10 +475,11 @@ async function runChat(port, msg) {
   let messages = (msg.messages || []).slice();
   let meta = { ...(msg.meta || {}) };
   let userQuestion = "";
+  let contextInfo = { attached: false, url: "", title: "", length: 0 };
 
   if (useContext) {
     try {
-      const { extracted, tab } = await fetchActiveTabAndExtract();
+      const { extracted, tab } = await fetchActiveTabAndExtract({ useCache: true });
       if (extracted && extracted.text && extracted.text.length >= 20) {
         const pageSnippet = extracted.text.length > 12000
           ? extracted.text.slice(0, 12000) + "\n\n[...页面内容已截断...]"
@@ -475,9 +499,19 @@ async function runChat(port, msg) {
           title: extracted.title,
           domain: safeDomain(tab.url),
         };
+        contextInfo = {
+          attached: true,
+          url: tab.url,
+          title: extracted.title || "",
+          length: extracted.text.length,
+          truncated: !!extracted.truncated,
+        };
+      } else {
+        contextInfo = { attached: false, url: tab.url, title: tab.title || "", length: 0, error: "页面正文太短" };
       }
     } catch (e) {
       console.warn("[sidebar-ai] chat context extraction failed:", e.message);
+      contextInfo = { attached: false, url: "", title: "", length: 0, error: String(e.message || e) };
     }
   }
 
@@ -489,8 +523,8 @@ async function runChat(port, msg) {
     }
   }
 
-  // 告诉 sidebar 端要持久化哪条 user 问题
-  port.postMessage({ type: "task/meta", taskId, persist, userQuestion });
+  // 告诉 sidebar 端要持久化哪条 user 问题，以及页面上下文是否真的附上了
+  port.postMessage({ type: "task/meta", taskId, persist, userQuestion, context: contextInfo });
 
   await runStream(port, taskId, {
     scope: "chat",
@@ -560,10 +594,29 @@ async function runSelection(port, msg) {
   });
 }
 
+// 只读取当前选中文本，交给 sidebar 填入对话输入框（不直接调用模型）
+async function getSelection(port, msg) {
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  let text = "";
+  if (tab) {
+    try {
+      const [{ result }] = await browser.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => window.getSelection()?.toString() || "",
+      });
+      text = result || "";
+    } catch (e) {
+      reportWarning("background:getSelection", e.message, { tabId: tab.id });
+    }
+  }
+  try { port.postMessage({ type: "selection/text", requestId: msg.requestId, text }); }
+  catch (e) { reportWarning("background:getSelection:post", e.message, {}); }
+}
+
 // ---------- 流式核心 ----------
 
 async function runStream(port, taskId, { scope, provider, model, messages, meta }) {
-  // 读取用户偏好：默认非流式（更稳定，DeepSeek/部分国产端点流式有兼容性坑）
+  // 读取用户偏好：默认流式（设置里可关闭，个别端点流式协议不兼容时使用）
   const settings = await loadSettings();
   const useStreaming = !!settings.streaming;
   const wantStreaming = useStreaming && supportsCapability({ provider, model }, "streaming");
@@ -815,6 +868,11 @@ browser.commands?.onCommand.addListener(async (cmd) => {
     broadcast({ type: "command", command: "translate" });
   } else if (cmd === "toggle-sidebar") {
     await toggleSidebar();
+  } else if (cmd === "discuss-selection") {
+    await openSidebar();
+    if (await waitForPorts()) {
+      broadcast({ type: "command", command: "chat-selection" });
+    }
   }
 });
 
@@ -835,9 +893,23 @@ function broadcast(msg) {
   }
 }
 
+// 等待 sidebar 的 port 建立（右键菜单/快捷键可能先把 sidebar 打开）
+async function waitForPorts(tries = 20) {
+  for (let i = 0; i < tries; i++) {
+    if (ports.size > 0) return true;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return ports.size > 0;
+}
+
 // ---------- 上下文菜单（划词）----------
 
 browser.runtime.onInstalled.addListener(() => {
+  setupContextMenus();
+});
+
+async function setupContextMenus() {
+  try { await browser.contextMenus.removeAll(); } catch { /* 首次安装时没有菜单，忽略 */ }
   browser.contextMenus?.create({
     id: "sidebar-ai-translate-sel",
     title: "用 Sidebar AI 翻译选中文本",
@@ -849,22 +921,52 @@ browser.runtime.onInstalled.addListener(() => {
     contexts: ["selection"],
   });
   browser.contextMenus?.create({
+    id: "sidebar-ai-chat-sel",
+    title: "用 Sidebar AI 讨论选中文本",
+    contexts: ["selection"],
+  });
+  browser.contextMenus?.create({
+    id: "sidebar-ai-page-summary",
+    title: "用 Sidebar AI 总结此页",
+    contexts: ["page"],
+  });
+  browser.contextMenus?.create({
+    id: "sidebar-ai-page-translate",
+    title: "用 Sidebar AI 翻译此页",
+    contexts: ["page"],
+  });
+  browser.contextMenus?.create({
     id: "sidebar-ai-vision-image",
     title: "用 Sidebar AI 识别图片",
     contexts: ["image"],
   });
-});
+}
 
 browser.contextMenus?.onClicked.addListener(async (info, _tab) => {
   await openSidebar();
+  if (info.menuItemId === "sidebar-ai-page-summary" || info.menuItemId === "sidebar-ai-page-translate") {
+    if (!(await waitForPorts())) {
+      reportWarning("context-menu", "no sidebar port, page action dropped", { menuItemId: info.menuItemId });
+      return;
+    }
+    broadcast({
+      type: "command",
+      command: info.menuItemId === "sidebar-ai-page-summary" ? "summarize" : "translate",
+    });
+    return;
+  }
+  if (info.menuItemId === "sidebar-ai-chat-sel") {
+    if (!(await waitForPorts())) {
+      reportWarning("context-menu", "no sidebar port, chat-selection dropped", {});
+      return;
+    }
+    broadcast({ type: "command", command: "chat-selection" });
+    return;
+  }
   if (info.menuItemId === "sidebar-ai-translate-sel" ||
       info.menuItemId === "sidebar-ai-explain-sel") {
     const cmd = info.menuItemId === "sidebar-ai-translate-sel" ? "selection-translate" : "selection-explain";
-    for (let i = 0; i < 20; i++) {
-      if (ports.size > 0) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    if (ports.size === 0) {
+    if (!(await waitForPorts())) {
       reportWarning("context-menu", "no sidebar port after 2s, command dropped", { cmd });
       return;
     }
@@ -873,11 +975,7 @@ browser.contextMenus?.onClicked.addListener(async (info, _tab) => {
   }
   if (info.menuItemId === "sidebar-ai-vision-image" && info.srcUrl) {
     // 等 sidebar 连上
-    for (let i = 0; i < 20; i++) {
-      if (ports.size > 0) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    if (ports.size === 0) {
+    if (!(await waitForPorts())) {
       reportWarning("context-menu", "no sidebar port, vision dropped", { srcUrl: info.srcUrl });
       return;
     }

@@ -81,6 +81,8 @@ body {
   border-radius: 4px;
 }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
+.stop-btn { color: var(--error); font-size: 13px; }
+.stop-btn:hover { background: var(--hover); color: var(--error); }
 
 /* Tabs */
 .tabs {
@@ -225,6 +227,12 @@ body {
 }
 .md-pending { color: var(--muted); font-style: italic; }
 .md-error { color: var(--error); }
+.result-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.result-actions[hidden] { display: none; }
 
 .copy-btn {
   float: right;
@@ -281,6 +289,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-bottom: 8px;
   font-size: 12px;
 }
@@ -292,6 +302,48 @@ body {
   color: var(--muted);
 }
 .chat-context-toggle input { margin: 0; }
+.page-chip {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}
+.chat-actions button {
+  font-size: 11px;
+  padding: 2px 8px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-actions button:hover { color: var(--text); background: var(--hover); }
+.chat-starters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 8px;
+}
+.chat-starters[hidden] { display: none; }
+.starter-btn {
+  font-size: 12px;
+  padding: 5px 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  cursor: pointer;
+}
+.starter-btn:hover { background: var(--hover); border-color: var(--primary); color: var(--primary); }
 .chat-list {
   display: flex;
   flex-direction: column;
@@ -320,6 +372,43 @@ body {
   font-size: 12px;
   text-align: center;
 }
+/* 聊天气泡内的 Markdown 排版（与 .result 对齐） */
+.chat-msg .md-content h1, .chat-msg .md-content h2, .chat-msg .md-content h3 {
+  margin: 10px 0 5px;
+  font-weight: 600;
+}
+.chat-msg .md-content h1 { font-size: 16px; }
+.chat-msg .md-content h2 { font-size: 15px; }
+.chat-msg .md-content h3 { font-size: 14px; }
+.chat-msg .md-content p { margin: 5px 0; }
+.chat-msg .md-content ul, .chat-msg .md-content ol { padding-left: 20px; }
+.chat-msg .md-content li { margin: 3px 0; }
+.chat-msg .md-content code {
+  background: var(--code-bg);
+  color: var(--code-fg);
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.chat-msg .md-content pre {
+  background: var(--code-bg);
+  color: var(--code-fg);
+  padding: 10px;
+  border-radius: 5px;
+  overflow-x: auto;
+}
+.chat-msg .md-content pre code { background: transparent; padding: 0; }
+.chat-msg .md-content a { color: var(--primary); text-decoration: none; }
+.chat-msg .md-content a:hover { text-decoration: underline; }
+.chat-msg .md-content blockquote {
+  border-left: 3px solid var(--border);
+  margin: 6px 0;
+  padding: 4px 10px;
+  color: var(--muted);
+}
+.chat-msg .md-content > :first-child { margin-top: 0; }
+.chat-msg .md-content > :last-child { margin-bottom: 0; }
 .chat-input-row {
   display: flex;
   gap: 6px;

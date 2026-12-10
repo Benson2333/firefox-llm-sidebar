@@ -5,7 +5,7 @@
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](https://opensource.org/licenses/MPL-2.0)
 [![Firefox](https://img.shields.io/badge/Firefox-142%2B-orange)](https://www.mozilla.org/firefox/)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-blue)](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json)
-[![Version](https://img.shields.io/badge/Version-0.3.6-blue)](https://github.com/Benson2333/firefox-llm-sidebar/releases)
+[![Version](https://img.shields.io/badge/Version-0.4.0-blue)](https://github.com/Benson2333/firefox-llm-sidebar/releases)
 
 > **Privacy-first**: No analytics, no telemetry, no remote code. All data stays in your browser.
 
@@ -15,8 +15,11 @@
 
 - **📑 Summarize** the current page (Alt+Shift+S) — one-click TL;DR, supports long articles
 - **🌐 Translate** selected text or whole page (Alt+Shift+T) — bilingual output optional
-- **💬 Chat** with the active LLM, optionally with page context pre-loaded
-- **🔍 Selection tools** — explain / translate the highlighted text without leaving the page
+- **💬 Chat** with the active LLM, optionally with page context pre-loaded; keeps the current session when you close the sidebar
+- **⏹ Stop / ↻ Regenerate** — cancel any running task, retry the last answer, copy any message
+- **📄 Page context chip** — see which page is attached (and how many characters) before you ask
+- **⚡ Quick starters** — summarize, extract key points, translate, or explain selection from the empty chat state
+- **🔍 Selection & page actions** — explain / translate / discuss the highlighted text, or summarize / translate the whole page from the right-click menu
 - **⚖️ Multi-model compare** — run 2-4 models side-by-side on the same input
 - **🖼 Vision** — right-click an image → "Identify with LLM 侧边栏" (supports OpenAI, Anthropic, Gemini, Ollama)
 - **📂 History** — every result is saved locally (IndexedDB), searchable, exportable as Markdown
@@ -45,6 +48,19 @@ Built-in adapters for:
 | **Custom** | User-defined | Any | Point to any base URL |
 
 > **Bring your own API key.** Stored locally, never sent to any third party.
+
+### Connect to Trae or a local gateway
+
+Trae IDE is a model **client** — as of 2026-12 it does not expose a public browser-callable API, so the extension cannot sign in to Trae directly. If you already run an OpenAI-compatible gateway on your machine, point the extension at it:
+
+| Gateway | Base URL preset |
+|---|---|
+| LiteLLM | `http://127.0.0.1:4000/v1` |
+| one-api / New API | `http://127.0.0.1:3000/v1` |
+| LM Studio | `http://127.0.0.1:1234/v1` |
+| Ollama | `http://127.0.0.1:11434` |
+
+In **Settings → Models → Add Provider**, pick the gateway preset (or "自定义 (OpenAI 兼容)"), fill in the base URL and model id, then set it as active. Community gateways that wrap Trae/free model stations into `/v1` also work the same way, but their stability and terms of service are your responsibility.
 
 ---
 
@@ -183,6 +199,14 @@ Copyright © 2025 WhiteBenson
 ---
 
 ## 📝 Changelog
+
+### v0.4.0
+- Streaming is on by default for new installs; settings copy updated
+- Added stop button, chat copy / regenerate, page context chip with attached-character count
+- Added quick starters for the empty chat state and a "discuss selected text" shortcut (`Alt+Shift+D`)
+- Added "discuss selected text" context menu and summary/translate regenerate
+- Added local OpenAI-compatible gateway presets (LiteLLM, one-api/New API, LM Studio)
+- Restored chat and history messages now render Markdown; fixed the summary "ask in chat" button not appearing
 
 ### v0.3.6
 - Fix innerHTML security warnings in DOMPurify and stream-renderer.js
